@@ -1,0 +1,15 @@
+services:
+  jacquard:
+    build: .
+    container_name: jacquard-rework
+    ports:
+      - "8000:8000"
+    volumes:
+      - jacquard-data:/data
+    environment:
+      # 求解前额外延时（秒），便于演示“求解期间交错报拆”；正常使用保持 0
+      SOLVE_DELAY: "0"
+    restart: unless-stopped
+
+volumes:
+  jacquard-data:

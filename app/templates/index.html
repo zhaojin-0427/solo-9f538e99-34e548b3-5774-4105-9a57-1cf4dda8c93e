@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双色提花返工助手</title>
+<style>
+  :root {
+    --c0: #e8eef7; --c1: #2b3a55; --ink: #1d2735; --line: #b9c4d4;
+    --rip: #c0392b; --tuck: #1e8449; --warn: #b9770e; --muted: #6b7a90;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+         color: var(--ink); background: #f4f6fa; }
+  header { background: var(--c1); color: #fff; padding: 14px 22px; }
+  header h1 { margin: 0; font-size: 19px; }
+  header p { margin: 4px 0 0; font-size: 12px; color: #c8d2e2; }
+  main { max-width: 1180px; margin: 0 auto; padding: 18px; display: grid;
+         grid-template-columns: 340px 1fr; gap: 18px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 15px; }
+  label { font-size: 13px; font-weight: 600; display: block; margin: 10px 0 4px; }
+  textarea, input, select { width: 100%; padding: 8px; border: 1px solid var(--line);
+         border-radius: 6px; font-size: 13px; font-family: ui-monospace, monospace; }
+  textarea { min-height: 150px; resize: vertical; }
+  button { border: 0; border-radius: 6px; padding: 8px 14px; font-size: 13px;
+           cursor: pointer; background: var(--c1); color: #fff; margin-top: 10px; }
+  button.secondary { background: #7d8ba3; }
+  button.danger { background: var(--rip); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
+  .banner { padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 12px;
+            display: none; white-space: pre-wrap; }
+  .banner.show { display: block; }
+  .banner.ok { background: #e6f4ea; border: 1px solid #9ed3af; color: var(--tuck); }
+  .banner.err { background: #fdecea; border: 1px solid #f2b6b0; color: var(--rip); }
+  .banner.warn { background: #fef6e4; border: 1px solid #ecd49a; color: var(--warn); }
+  .meta { font-size: 12px; color: var(--muted); margin: 6px 0; }
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .toolbar button { margin-top: 0; }
+  .grid-wrap { overflow-x: auto; }
+  table.grid { border-collapse: separate; border-spacing: 0; margin-top: 8px; }
+  table.grid td { padding: 0; text-align: center; vertical-align: middle; }
+  .rownum { font-size: 11px; color: var(--muted); padding-right: 8px; min-width: 46px;
+            white-space: nowrap; }
+  .cell { width: 34px; height: 34px; border: 1px solid #8fa0b8; font-size: 11px;
+          display: flex; align-items: center; justify-content: center; font-weight: 600; }
+  .cell.v0 { background: var(--c0); color: #41506a; }
+  .cell.v1 { background: var(--c1); color: #eef2f8; }
+  .gap { width: 22px; height: 34px; position: relative; font-size: 15px; line-height: 1;
+         color: var(--tuck); font-weight: 700; }
+  .gap.illegal { color: #c7cfdb; }
+  .gap .mark { display: block; }
+  .gap .gnum { position: absolute; bottom: -2px; left: 0; right: 0; font-size: 9px;
+               color: var(--muted); font-weight: 400; }
+  tr.rip .cell { outline: 2px solid var(--rip); outline-offset: -2px; }
+  tr.rip .rownum { color: var(--rip); font-weight: 700; }
+  tr.retain .rownum::after { content: " ✓保留"; color: var(--tuck); }
+  .tuck-rec { color: var(--tuck); }
+  .tuck-plan { color: var(--tuck); }
+  .tuck-bad { color: var(--rip); }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; margin: 10px 0;
+            color: var(--muted); }
+  .legend span::before { content: ""; display: inline-block; width: 12px; height: 12px;
+            margin-right: 5px; border-radius: 3px; vertical-align: -1px; }
+  .lg-rip::before { background: var(--rip); }
+  .lg-tuck::before { background: var(--tuck); }
+  .lg-v0::before { background: var(--c0); border: 1px solid #8fa0b8; }
+  .lg-v1::before { background: var(--c1); }
+  .rowform { margin-top: 6px; padding: 10px; background: #f7f9fc; border-radius: 8px;
+             border: 1px dashed var(--line); }
+  .rowform .inline { display: flex; gap: 8px; align-items: center; }
+  .rowform input { width: 130px; }
+  .row-actions { font-size: 11px; }
+  .row-actions button { padding: 3px 8px; margin: 0 0 0 6px; font-size: 11px; }
+  ul.pats { list-style: none; padding: 0; margin: 0; font-size: 13px; }
+  ul.pats li { padding: 8px; border: 1px solid var(--line); border-radius: 6px;
+               margin-bottom: 6px; cursor: pointer; }
+  ul.pats li:hover { background: #f0f4fa; }
+  ul.pats li.active { border-color: var(--c1); background: #e9eff8; }
+  .stat { font-size: 13px; margin: 4px 0; }
+  .stat b { font-size: 15px; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid #cfd8e6;
+          border-top-color: var(--c1); border-radius: 50%; animation: sp .8s linear infinite;
+          vertical-align: -2px; margin-right: 6px; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  code { background: #eef2f8; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>双色提花返工助手 · 浮线固线求解</h1>
+  <p>色段两端为天然固线点；段内可加藏线，相邻固线点跨针数不得超限；相邻两行不得同缝藏线。最多 24 行 × 16 针。</p>
+</header>
+<main>
+  <section>
+    <div class="card">
+      <h2>1. 粘贴双色方格图</h2>
+      <textarea id="gridInput" placeholder="例如：&#10;ABABAB&#10;AABBBB&#10;BBBBAA"></textarea>
+      <div class="hint">两个不同的非空白字符代表两色；每行等宽，空格会自动忽略。</div>
+      <label>浮线最长跨针数 L</label>
+      <input id="limitInput" type="number" min="1" value="2" style="width:120px">
+      <button id="createBtn">新建图样</button>
+      <div id="createMsg" class="banner"></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2>历史图样</h2>
+      <ul class="pats" id="patList"></ul>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>2. 实织与返工</h2>
+      <div id="mainBanner" class="banner"></div>
+      <div id="emptyHint" class="hint">尚未载入图样，请先在左侧新建。</div>
+      <div id="workArea" style="display:none">
+        <div class="meta" id="metaLine"></div>
+        <div class="stat">剩余已织行：<b id="wovenStat">0</b> 行　<span id="wovenRows"></span></div>
+        <div class="toolbar" style="margin:10px 0">
+          <button id="solveBtn">计算返工方案</button>
+          <button id="unravelBtn" class="danger">从末行报拆 1 行</button>
+          <button id="refreshBtn" class="secondary">刷新</button>
+          <label style="margin:0">修改 L：
+            <input id="limitEdit" type="number" min="1" style="width:90px;display:inline-block">
+          </label>
+          <button id="limitBtn" class="secondary">应用</button>
+        </div>
+        <div id="solveStatus"></div>
+        <div class="legend">
+          <span class="lg-v0">颜色 A</span><span class="lg-v1">颜色 B</span>
+          <span class="lg-rip">红框＝待拆行</span><span class="lg-tuck">▼＝藏线针缝</span>
+        </div>
+        <div class="grid-wrap" id="gridHost"></div>
+        <div class="rowform">
+          <div class="inline">
+            <label style="margin:0">行号(0 起)</label>
+            <input id="rowIdx" type="number" min="0" value="0" style="width:90px">
+            <label style="margin:0">藏线缝编号(逗号分隔，留空＝无)</label>
+            <input id="gapInput" placeholder="如 2,5">
+            <button id="recordBtn">录入本行</button>
+          </div>
+          <div class="hint" id="legalHint"></div>
+          <div id="recordMsg" class="banner"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null;
+let stateVersion = null;
+let pollTimer = null;
+
+function showBanner(el, kind, text) {
+  el.className = "banner show " + kind;
+  el.textContent = text;
+}
+function clearBanner(el) { el.className = "banner"; el.textContent = ""; }
+
+async function api(path, opts) {
+  const resp = await fetch(path, opts);
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(body.error || ("HTTP " + resp.status));
+  return body;
+}
+
+async function loadPatterns(activeId) {
+  const data = await api("/api/patterns");
+  const ul = $("patList");
+  ul.innerHTML = "";
+  for (const p of data.patterns) {
+    const li = document.createElement("li");
+    if (activeId === p.id) li.className = "active";
+    li.innerHTML = `#${p.id}　${p.height}行×${p.width}针　L=${p.max_float}<br>
+      <span style="color:var(--muted);font-size:11px">实录 ${p.woven_rows} 行 · v${p.version}</span>`;
+    li.onclick = () => loadPattern(p.id);
+    ul.appendChild(li);
+  }
+}
+
+async function loadPattern(id) {
+  state = await api(`/api/patterns/${id}`);
+  stateVersion = state.version;
+  applyState();
+  loadPatterns(id);
+}
+
+function applyState() {
+  // 版本变化意味着旧指引失效
+  if (stateVersion !== null && state.version !== stateVersion) {
+    stateVersion = state.version;
+    showBanner($("mainBanner"), "warn",
+      "图样状态已更新（报拆/录入/改限），旧指引已失效。请重新点击“计算返工方案”。");
+  } else {
+    stateVersion = state.version;
+  }
+  $("emptyHint").style.display = "none";
+  $("workArea").style.display = "block";
+  $("limitEdit").value = state.max_float;
+  $("metaLine").textContent =
+    `图样 #${state.id} · ${state.height} 行 × ${state.width} 针 · L=${state.max_float} · 版本 v${state.version}`;
+  const wovenIdx = state.rows.filter(r => r.woven).map(r => r.index);
+  $("wovenStat").textContent = wovenIdx.length;
+  $("wovenRows").textContent = wovenIdx.length ? "（行 " + wovenIdx.join(", ") + "）" : "";
+  $("rowIdx").max = state.height - 1;
+  renderGrid();
+}
+
+function renderGrid() {
+  const host = $("gridHost");
+  host.innerHTML = "";
+  const sol = state.solution && state.solution.version === state.version
+    ? state.solution.payload : null;
+  const W = state.width;
+  const table = document.createElement("table");
+  table.className = "grid";
+
+  // 缝编号表头（与数据行同构：针位格 + 缝格交替）
+  const head = document.createElement("tr");
+  head.innerHTML = '<td class="rownum"></td>';
+  for (let x = 0; x < W; x++) {
+    const td = document.createElement("td");
+    td.innerHTML = '<div class="cell" style="background:#f4f6fa;border-style:dashed"></div>';
+    head.appendChild(td);
+    if (x < W - 1) {
+      const gap = document.createElement("td");
+      gap.className = "gap illegal";
+      gap.innerHTML = `<span class="gnum">缝${x + 1}</span>`;
+      head.appendChild(gap);
+    }
+  }
+  table.appendChild(head);
+
+  state.rows.forEach((row, r) => {
+    const tr = document.createElement("tr");
+    const rip = sol && sol.rows_to_rip.includes(r);
+    const retain = sol && sol.solvable && r < sol.retained;
+    tr.className = [rip ? "rip" : "", retain ? "retain" : ""].join(" ");
+    const label = document.createElement("td");
+    label.className = "rownum";
+    label.textContent = `行${r}${row.woven ? "（已织）" : ""}`;
+    tr.appendChild(label);
+
+    const planGaps = sol ? sol.tuck_gaps[r] : [];
+    for (let x = 0; x < W; x++) {
+      const cell = document.createElement("td");
+      cell.innerHTML = `<div class="cell v${row.cells[x]}">${state.symbols[row.cells[x]]}</div>`;
+      tr.appendChild(cell);
+      if (x < W - 1) {
+        const g = x + 1;
+        const gap = document.createElement("td");
+        const legal = row.legal_gaps.includes(g);
+        gap.className = "gap " + (legal ? "" : "illegal");
+        const recorded = row.recorded_gaps.includes(g);
+        const planned = planGaps.includes(g);
+        let mark = "";
+        if (recorded && planned) mark = '<span class="mark tuck-rec">▼</span>';
+        else if (recorded) mark = '<span class="mark tuck-rec">●</span>';
+        else if (planned) mark = '<span class="mark tuck-plan">▼</span>';
+        gap.innerHTML = mark + `<span class="gnum">${g}</span>`;
+        tr.appendChild(gap);
+      }
+    }
+    table.appendChild(tr);
+
+    // 行说明行
+    const note = document.createElement("tr");
+    note.innerHTML = `<td></td><td colspan="${2 * W - 1}" class="hint" style="text-align:left">
+      合法藏线缝：[${row.legal_gaps.join(", ") || "无"}]
+      实录：[${row.recorded_gaps.join(", ") || "无"}]
+      ${sol ? `｜方案：[${planGaps.join(", ") || "无"}]` +
+        (rip ? "　<b style='color:var(--rip)'>← 待拆</b>" :
+        (retain ? "　<b style='color:var(--tuck)'>← 保留</b>" :
+        "　<b style='color:var(--tuck)'>← 补织</b>")) : ""}
+    </td>`;
+    table.appendChild(note);
+  });
+  host.appendChild(table);
+
+  // 方案结论横幅
+  if (sol) {
+    if (!sol.solvable) {
+      showBanner($("mainBanner"), "err",
+        "从头织也无解：" + (sol.prefix_fail_reason || "相邻行藏线缝冲突无法避免") +
+        "。实录已保留，可放宽浮线限制 L 后重试。");
+    } else {
+      const ripTxt = sol.rows_to_rip.length ? "待拆行 " + sol.rows_to_rip.join(", ") : "无需拆行";
+      showBanner($("mainBanner"), "ok",
+        `最少拆 ${sol.rows_to_rip.length} 行（保留前 ${sol.retained} 行）；${ripTxt}；` +
+        `补织藏线总数 ${sol.suffix_tuck_count} 处（全图 ${sol.total_tuck_count} 处）。` +
+        (sol.prefix_fail_row !== null ?
+          `\n首条失效实录：行 ${sol.prefix_fail_row} —— ${sol.prefix_fail_reason}。` : ""));
+    }
+  }
+  $("legalHint").textContent =
+    "提示：每行合法缝随色段变化，录入非法缝会被拒绝；边界缝是天然固线点，不能录入。";
+}
+
+// ---------- 新建图样 ----------
+$("createBtn").onclick = async () => {
+  try {
+    clearBanner($("createMsg"));
+    const body = await api("/api/patterns", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        grid_text: $("gridInput").value,
+        max_float: parseInt($("limitInput").value, 10)
+      })
+    });
+    state = body; stateVersion = state.version;
+    clearBanner($("mainBanner"));
+    applyState();
+    loadPatterns(state.id);
+  } catch (e) { showBanner($("createMsg"), "err", e.message); }
+};
+
+// ---------- 录入一行 ----------
+$("recordBtn").onclick = async () => {
+  try {
+    const r = parseInt($("rowIdx").value, 10);
+    const gaps = $("gapInput").value.split(",").map(s => parseInt(s.trim(), 10))
+                   .filter(s => !Number.isNaN(s));
+    const body = await api(`/api/patterns/${state.id}/rows/${r}/record`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gaps })
+    });
+    state = body; applyState();
+    showBanner($("recordMsg"), "ok", `行 ${r} 实录已保存（版本 v${state.version}）`);
+  } catch (e) { showBanner($("recordMsg"), "err", e.message); }
+};
+
+// ---------- 从末行报拆 ----------
+$("unravelBtn").onclick = async () => {
+  try {
+    const body = await api(`/api/patterns/${state.id}/unravel`, { method: "POST" });
+    state = body; applyState();
+    showBanner($("mainBanner"), "warn",
+      `已拆除末行实录（行 ${body.unraveled_row}），剩余已织行立即更新；旧指引作废。`);
+  } catch (e) { showBanner($("mainBanner"), "err", e.message); }
+};
+
+// ---------- 改 L ----------
+$("limitBtn").onclick = async () => {
+  try {
+    state = await api(`/api/patterns/${state.id}/limit`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ max_float: parseInt($("limitEdit").value, 10) })
+    });
+    applyState();
+  } catch (e) { showBanner($("mainBanner"), "err", e.message); }
+};
+
+// ---------- 求解 + 轮询（版本核对，迟到结果不恢复旧指引） ----------
+$("solveBtn").onclick = async () => {
+  try {
+    clearBanner($("mainBanner"));
+    const submittedVersion = state.version;
+    const { job_id } = await api(`/api/patterns/${state.id}/solve`, { method: "POST" });
+    $("solveBtn").disabled = true;
+    $("solveStatus").innerHTML = '<span class="spin"></span>求解中…';
+    pollTimer = setInterval(async () => {
+      try {
+        const job = await api(`/api/jobs/${job_id}`);
+        if (job.status === "running") return;
+        clearInterval(pollTimer); pollTimer = null;
+        $("solveBtn").disabled = false;
+        $("solveStatus").textContent = "";
+        const fresh = await api(`/api/patterns/${state.id}`);
+        if (job.status === "stale" || job.version !== fresh.version
+            || submittedVersion !== fresh.version) {
+          state = fresh; stateVersion = fresh.version;
+          applyState();
+          showBanner($("mainBanner"), "warn",
+            "计算完成时图样已变化（求解期间发生报拆/录入），该迟到结果已丢弃，旧指引不会恢复。请重新计算。");
+          return;
+        }
+        state = fresh; stateVersion = fresh.version;
+        applyState();
+      } catch (e) {
+        clearInterval(pollTimer); pollTimer = null;
+        $("solveBtn").disabled = false;
+        $("solveStatus").textContent = "";
+        showBanner($("mainBanner"), "err", e.message);
+      }
+    }, 400);
+  } catch (e) { showBanner($("mainBanner"), "err", e.message); }
+};
+
+$("refreshBtn").onclick = () => state && loadPattern(state.id);
+loadPatterns();
+</script>
+</body>
+</html>
