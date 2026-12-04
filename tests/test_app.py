@@ -207,3 +207,108 @@ def test_grid_parse_matches_stored(client):
     assert st["grid"] == parse_grid(text)
     assert st["symbols"] == ["A", "B"]
     assert st["width"] == 4 and st["height"] == 2
+
+
+def test_two_patterns_solve_independently_with_same_version(client):
+    """两幅图交错求解：各自有独立任务和方案，即使版本号相同也不串用。"""
+    left = create(client, "AAAAB\nAAAAB", 2)
+    right = create(client, "AAAAB\nAAAAB", 2)   # 同一图样、同一版本 v1
+    assert left["version"] == right["version"] == 1
+
+    job_l = client.post(f"/api/patterns/{left['id']}/solve").get_json()
+    job_r = client.post(f"/api/patterns/{right['id']}/solve").get_json()
+    assert job_l["job_id"] != job_r["job_id"]
+    assert job_l["job"]["pattern_id"] == left["id"]
+    assert job_r["job"]["pattern_id"] == right["id"]
+
+    res_l = wait_job(client, job_l["job_id"])
+    res_r = wait_job(client, job_r["job_id"])
+    assert res_l["status"] == "done" and res_r["status"] == "done"
+
+    st_l = client.get(f"/api/patterns/{left['id']}").get_json()
+    st_r = client.get(f"/api/patterns/{right['id']}").get_json()
+    assert st_l["solution"] is not None and st_r["solution"] is not None
+    assert st_l["solution"]["version"] == st_l["version"]
+    assert st_r["solution"]["version"] == st_r["version"]
+    # 两幅图版本相同，但方案各自落库，互不覆盖
+    assert st_l["solution"]["payload"] == st_r["solution"]["payload"]
+    assert st_l["solution"]["version"] == st_r["solution"]["version"] == 1
+
+
+def test_resume_solve_status_for_pattern(client):
+    """换回原图时可续查该图样的最近任务；已算好则方案直接可用。"""
+    st = create(client, "AAAAB\nAAAAB", 2)
+    pid = st["id"]
+    client.post(f"/api/patterns/{pid}/rows/0/record", json={"gaps": [1, 3]})
+    job = client.post(f"/api/patterns/{pid}/solve").get_json()
+
+    status = client.get(f"/api/patterns/{pid}/solve-status").get_json()
+    assert status["pattern_id"] == pid
+    assert status["job"]["id"] == job["job_id"]
+    assert status["job"]["status"] == "running"
+
+    wait_job(client, job["job_id"])
+    status = client.get(f"/api/patterns/{pid}/solve-status").get_json()
+    assert status["job"]["status"] == "done"
+    assert status["state"]["solution"]["version"] == status["state"]["version"]
+    assert status["state"]["id"] == pid
+
+    # 另一幅图没有任务，也不应看到上一幅的任务
+    other = create(client, "ABBA\nBBAA", 2)["id"]
+    other_status = client.get(f"/api/patterns/{other}/solve-status").get_json()
+    assert other_status["job"] is None
+
+
+def test_new_solve_supersedes_running_job(client):
+    """同一幅图重复求解：旧任务算完只标记 superseded，不落库、不覆盖新方案。"""
+    st = create(client, "AAAAB\nAAAAB", 2)
+    pid = st["id"]
+    client.post(f"/api/patterns/{pid}/rows/0/record", json={"gaps": [1, 3]})
+    first = client.post(f"/api/patterns/{pid}/solve").get_json()
+    second = client.post(f"/api/patterns/{pid}/solve").get_json()
+
+    r1 = wait_job(client, first["job_id"])
+    r2 = wait_job(client, second["job_id"])
+    assert r1["status"] == "superseded"
+    assert r2["status"] == "done"
+    st = client.get(f"/api/patterns/{pid}").get_json()
+    assert st["solution"] is not None
+    assert st["solution"]["version"] == st["version"]
+
+
+def test_late_stale_result_does_not_overwrite_newer_solution(client):
+    """旧任务迟到不得覆盖后来的新方案。"""
+    st = create(client, "AAAAB\nAAAAB", 2)
+    pid = st["id"]
+    client.post(f"/api/patterns/{pid}/rows/0/record", json={"gaps": [1, 3]})
+    slow = client.post(f"/api/patterns/{pid}/solve").get_json()
+    # 求解期间改 L：旧任务必 stale；再求解得到新方案
+    client.patch(f"/api/patterns/{pid}/limit", json={"max_float": 3})
+    fresh = client.post(f"/api/patterns/{pid}/solve").get_json()
+    r_fresh = wait_job(client, fresh["job_id"])
+    assert r_fresh["status"] == "done"
+    st_after_fresh = client.get(f"/api/patterns/{pid}").get_json()
+    assert st_after_fresh["solution"]["payload"]["solvable"] is True
+
+    r_slow = wait_job(client, slow["job_id"])
+    assert r_slow["status"] == "stale"
+    st_final = client.get(f"/api/patterns/{pid}").get_json()
+    assert st_final["version"] == st_after_fresh["version"]
+    assert st_final["solution"] == st_after_fresh["solution"]
+
+
+def test_list_exposes_job_and_solution_status(client):
+    """历史列表带 has_solution / job_status，供前端展示与续查。"""
+    st = create(client, "ABBA\nBBAA", 2)
+    pid = st["id"]
+    job = client.post(f"/api/patterns/{pid}/solve").get_json()
+    lst = client.get("/api/patterns").get_json()["patterns"]
+    row = next(p for p in lst if p["id"] == pid)
+    assert row["has_solution"] is False
+    assert row["job_status"] == "running"
+    wait_job(client, job["job_id"])
+    row = next(p for p in client.get("/api/patterns").get_json()["patterns"]
+               if p["id"] == pid)
+    assert row["has_solution"] is True
+    assert row["job_status"] == "done"
+

@@ -2,10 +2,11 @@
 
 防陈旧结果机制
 ==============
-图样有单调递增的 version：任何会改变指引的操作（录入/拆除实录、改浮线限制）
-都会使 version+1，并清空已采纳的旧方案。后台求解任务提交时记录当时的
-version，完成后只有 version 仍一致才写入结果；前端轮询时也核对本地
-version，迟到的旧结果不会恢复旧指引。
+每个图样有单调递增的 version：任何会改变指引的操作（录入/拆除实录、改浮线
+限制）都会使 version+1，并清空已采纳的旧方案。后台求解任务提交时记录当时的
+version 与图样独立的 solve_seq，完成后只有 version 仍一致、且没有被更新一次
+求解取代，才写入结果；前端按图样分别缓存状态、分别轮询，迟到的旧结果不会
+恢复旧指引，也不会串到另一幅正在查看的图样上。
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+import uuid
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 
@@ -90,38 +92,86 @@ def create_app() -> Flask:
             result = solve(snapshot["grid"], snapshot["limit"],
                            snapshot["masks"], snapshot["woven"])
             with closing(dbmod.get_db(DB_PATH)) as conn:
+                # 以写事务收紧“核对版本 + 落库”的窗口：录入/报拆无法插在中间，
+                # 保证落库的方案一定属于当时的最新状态。
+                conn.execute("BEGIN IMMEDIATE")
                 pat = dbmod.get_pattern(conn, pid)
                 stale = pat is None or pat["version"] != version
-                if not stale:
-                    dbmod.save_solution(conn, pid, version, result)
+                superseded = pat is not None and pat["solve_seq"] != snapshot["seq"]
+                saved = not stale and not superseded
+                if saved:
+                    dbmod.save_solution(conn, pid, version, result, commit=False)
+                conn.commit()
+                if saved:
+                    pat = dbmod.get_pattern(conn, pid)
                 cur_version = None if pat is None else pat["version"]
+                cur_seq = None if pat is None else pat["solve_seq"]
+            status = "stale" if stale else ("superseded" if superseded else "done")
             with _jobs_lock:
                 _jobs[job_id].update(
-                    status="stale" if stale else "done",
+                    status=status,
                     result=result,
+                    saved=saved,
                     current_version=cur_version,
+                    current_solve_seq=cur_seq,
                 )
         except Exception as exc:  # pragma: no cover - 防御性
             with _jobs_lock:
                 _jobs[job_id].update(status="error", error=str(exc))
 
     def enqueue_solve(conn, pid: int) -> str:
+        # 每个图样有独立的 solve_seq（存在图样行上，按图样隔离）。
+        # 新提交使旧任务的输出失效：旧任务即使算完也只会记为 superseded，不落库。
+        seq = dbmod.bump_solve_seq(conn, pid)
         state = pattern_state(conn, pid)
         version = state["version"]
-        job_id = f"p{pid}-v{version}-{threading.get_ident()}-{len(_jobs)}"
+        job_id = f"p{pid}-s{seq}-{uuid.uuid4().hex[:8]}"
         snapshot = {
             "grid": state["grid"],
             "limit": state["max_float"],
             "masks": [r["recorded_mask"] for r in state["rows"]],
             "woven": [r["woven"] for r in state["rows"]],
+            "seq": seq,
         }
         with _jobs_lock:
             _jobs[job_id] = {"id": job_id, "pattern_id": pid, "version": version,
-                             "status": "running"}
+                             "solve_seq": seq, "status": "running"}
+            # 每个图样只保留最近若干已完成任务，避免内存无限增长
+            finished = [j for j in _jobs.values()
+                        if j["pattern_id"] == pid and j["status"] != "running"]
+            for old in sorted(finished, key=lambda j: j["solve_seq"])[:-20]:
+                _jobs.pop(old["id"], None)
         executor.submit(run_job, job_id, pid, snapshot, version)
         return job_id
 
+    def latest_job(conn, pid: int) -> dict | None:
+        """该图样最近一次提交的求解任务（换回原图时续查进度用）。
+
+        以该图样当前的 solve_seq 为准；没有 solve_seq 时退化为该图样最新的任务。
+        """
+        seq = None
+        if conn is not None:
+            pat = dbmod.get_pattern(conn, pid)
+            if pat is None:
+                return None
+            seq = pat["solve_seq"]
+        with _jobs_lock:
+            match = None
+            for job in _jobs.values():
+                if job["pattern_id"] != pid:
+                    continue
+                if seq is not None and job["solve_seq"] != seq:
+                    continue
+                if match is None or job["solve_seq"] > match["solve_seq"]:
+                    match = job
+            return dict(match) if match is not None else None
+
     # ---------- 页面 ----------
+    def _job_snapshot(job_id: str) -> dict | None:
+        with _jobs_lock:
+            job = _jobs.get(job_id)
+            return dict(job) if job is not None else None
+
     @app.get("/")
     def index():
         return render_template("index.html")
@@ -129,7 +179,12 @@ def create_app() -> Flask:
     @app.get("/api/patterns")
     def api_list():
         with closing(dbmod.get_db(DB_PATH)) as conn:
-            return jsonify({"patterns": dbmod.list_patterns(conn)})
+            pats = dbmod.list_patterns(conn)
+            for p in pats:
+                job = latest_job(conn, p["id"])
+                p["job_status"] = None if job is None else job["status"]
+                p["job_id"] = None if job is None else job["id"]
+            return jsonify({"patterns": pats})
 
     @app.post("/api/patterns")
     def api_create():
@@ -225,8 +280,9 @@ def create_app() -> Flask:
             if dbmod.get_pattern(conn, pid) is None:
                 return jsonify({"error": "图样不存在"}), 404
             job_id = enqueue_solve(conn, pid)
+            job = _job_snapshot(job_id)
             state = pattern_state(conn, pid)
-        return jsonify({"job_id": job_id, "state": state}), 202
+        return jsonify({"job_id": job_id, "job": job, "state": state}), 202
 
     @app.get("/api/jobs/<job_id>")
     def api_job(job_id: str):
@@ -235,6 +291,20 @@ def create_app() -> Flask:
             if job is None:
                 return jsonify({"error": "任务不存在"}), 404
             return jsonify(dict(job))
+
+    @app.get("/api/patterns/<int:pid>/solve-status")
+    def api_solve_status(pid: int):
+        """换回原图时续查该图样最近一次求解的进度/方案。
+
+        返回 job（若有后台任务）与图样当前状态；方案是否有效由前端按
+        solution.version == version 判定，有效则直接显示，无需重算。
+        """
+        with closing(dbmod.get_db(DB_PATH)) as conn:
+            if dbmod.get_pattern(conn, pid) is None:
+                return jsonify({"error": "图样不存在"}), 404
+            return jsonify({"pattern_id": pid,
+                            "job": latest_job(conn, pid),
+                            "state": pattern_state(conn, pid)})
 
     return app
 

@@ -4,3 +4,5 @@ data/
 .pytest_cache/
 .venv/
 *.db
+node_modules/
+package-lock.json

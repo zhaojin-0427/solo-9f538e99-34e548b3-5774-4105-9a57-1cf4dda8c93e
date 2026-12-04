@@ -78,6 +78,10 @@
                margin-bottom: 6px; cursor: pointer; }
   ul.pats li:hover { background: #f0f4fa; }
   ul.pats li.active { border-color: var(--c1); background: #e9eff8; }
+  .pat-status { font-size: 11px; color: var(--muted); }
+  .pat-status.run { color: var(--warn); }
+  .pat-status.ok { color: var(--tuck); }
+  .pat-status.bad { color: var(--rip); }
   .stat { font-size: 13px; margin: 4px 0; }
   .stat b { font-size: 15px; }
   .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid #cfd8e6;
@@ -150,9 +154,38 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let state = null;
-let stateVersion = null;
-let pollTimer = null;
+
+// ---------- 状态模型（全部按图样 id 隔离） ----------
+// cache:    pid -> 最近一次拿到的图样状态（含方案）
+// runtimes: pid -> {jobId, submittedVersion, status, timer} 后台求解任务
+const cache = new Map();
+const runtimes = new Map();
+const submitting = new Set();  // 求解请求在途的图样 id
+let activeId = null;      // 当前选中并正在查看的图样
+let selectToken = 0;      // 连点图样时只认最后一次选择
+
+function currentState() {
+  return activeId == null ? null : (cache.get(activeId) || null);
+}
+function isRunning(pid) {
+  if (submitting.has(pid)) return true;
+  const rt = runtimes.get(pid);
+  return !!rt && rt.status === "running";
+}
+function mergeState(pid, st) {
+  if (!st || st.id !== pid) return false;
+  const cur = cache.get(pid);
+  if (cur && cur.version > st.version) return false;  // 迟到的旧状态，丢弃
+  if (cur && cur.version === st.version && cur.solution && !st.solution) {
+    return false;  // 同版本的迟到回包缺少已采纳的方案，不覆盖
+  }
+  cache.set(pid, st);
+  return true;
+}
+function stopTimer(pid) {
+  const rt = runtimes.get(pid);
+  if (rt && rt.timer) { clearInterval(rt.timer); rt.timer = null; }
+}
 
 function showBanner(el, kind, text) {
   el.className = "banner show " + kind;
@@ -167,54 +200,146 @@ async function api(path, opts) {
   return body;
 }
 
-async function loadPatterns(activeId) {
-  const data = await api("/api/patterns");
+// ---------- 历史图样列表 ----------
+async function loadPatterns() {
+  let data;
+  try { data = await api("/api/patterns"); } catch (e) { return; }
   const ul = $("patList");
   ul.innerHTML = "";
   for (const p of data.patterns) {
     const li = document.createElement("li");
     if (activeId === p.id) li.className = "active";
+    let status = "尚无方案", cls = "";
+    if (isRunning(p.id)) { status = "求解中…"; cls = "run"; }
+    else if (p.job_status === "running") { status = "求解中…（后台）"; cls = "run"; }
+    else {
+      const st = cache.get(p.id);
+      if (st && st.solution && st.solution.version === st.version) {
+        status = "已有方案"; cls = "ok";
+      } else if (p.has_solution) { status = "已有方案"; cls = "ok"; }
+    }
     li.innerHTML = `#${p.id}　${p.height}行×${p.width}针　L=${p.max_float}<br>
-      <span style="color:var(--muted);font-size:11px">实录 ${p.woven_rows} 行 · v${p.version}</span>`;
-    li.onclick = () => loadPattern(p.id);
+      <span style="color:var(--muted);font-size:11px">实录 ${p.woven_rows} 行 · v${p.version}</span>
+      <span class="pat-status ${cls}">　${status}</span>`;
+    li.onclick = () => selectPattern(p.id);
     ul.appendChild(li);
+    // 重新打开列表时，若发现该图样后台任务仍在跑而本地没在轮询，接上进度
+    // （本页轮询结束后由 status !== running 体现；这里处理别的标签页/刷新后的续查）
+    if (!isRunning(p.id) && p.job_status === "running" && p.job_id) {
+      ensurePoll(p.id, p.job_id, p.version);
+    }
   }
 }
 
-async function loadPattern(id) {
-  state = await api(`/api/patterns/${id}`);
-  stateVersion = state.version;
+// ---------- 打开图样（只打开最后选中的一幅） ----------
+async function selectPattern(id) {
+  const token = ++selectToken;
+  activeId = id;
+  clearBanner($("mainBanner"));
+  clearBanner($("recordMsg"));
+  // 有缓存先显示该图（绝不会显示上一幅），无缓存则显示载入中
   applyState();
-  loadPatterns(id);
+  loadPatterns();
+
+  let data;
+  try {
+    data = await api(`/api/patterns/${id}/solve-status`);
+  } catch (e) {
+    if (token !== selectToken) return;   // 已被更晚的选择取代
+    activeId = null;
+    applyState();
+    showBanner($("mainBanner"), "err", e.message);
+    return;
+  }
+  mergeState(id, data.state);
+  if (token !== selectToken) return;  // 迟到的选择回包：只更新缓存，不动当前页
+  applyState();
+  handleOpenJob(id, data.job);
+  loadPatterns();
 }
 
-function applyState() {
-  // 版本变化意味着旧指引失效
-  if (stateVersion !== null && state.version !== stateVersion) {
-    stateVersion = state.version;
+// 换回原图时续查这次求解：还在算就接着轮询；已算好则直接显示。
+function handleOpenJob(pid, job) {
+  if (!job) return;
+  if (job.status === "running") {
+    ensurePoll(pid, job.id, job.version);
+    return;
+  }
+  if (pid !== activeId) return;
+  if (job.status === "stale") {
     showBanner($("mainBanner"), "warn",
-      "图样状态已更新（报拆/录入/改限），旧指引已失效。请重新点击“计算返工方案”。");
-  } else {
-    stateVersion = state.version;
+      "上次求解完成时图样已变化（求解期间发生报拆/录入），该结果已过期未采纳，请重新计算。");
+  } else if (job.status === "superseded") {
+    showBanner($("mainBanner"), "warn",
+      "上次求解已被更新的一次求解取代，旧结果未采纳，请以最新方案为准。");
+  } else if (job.status === "error") {
+    showBanner($("mainBanner"), "err", "上次求解失败：" + (job.error || "未知错误"));
+  }
+  // done：方案若仍有效，applyState 已在图上直接显示，无需重算
+}
+
+// ---------- 视图渲染（只渲染 activeId 对应图样） ----------
+function applyState() {
+  const st = currentState();
+  if (activeId == null) {
+    $("workArea").style.display = "none";
+    $("emptyHint").style.display = "block";
+    $("emptyHint").textContent = "尚未载入图样，请先在左侧新建。";
+    $("gridHost").innerHTML = "";
+    $("metaLine").textContent = "";
+    $("wovenStat").textContent = "0";
+    $("wovenRows").textContent = "";
+    $("solveBtn").disabled = true;
+    $("unravelBtn").disabled = true;
+    $("recordBtn").disabled = true;
+    $("solveStatus").textContent = "";
+    return;
+  }
+  if (!st) {
+    // 已选图样但还没拿到数据：先锁住录入/报拆/求解，绝不操作上一幅
+    $("workArea").style.display = "none";
+    $("emptyHint").style.display = "block";
+    $("emptyHint").textContent = `正在载入图样 #${activeId}…`;
+    $("gridHost").innerHTML = "";
+    $("metaLine").textContent = "";
+    $("wovenStat").textContent = "0";
+    $("wovenRows").textContent = "";
+    $("solveBtn").disabled = true;
+    $("unravelBtn").disabled = true;
+    $("recordBtn").disabled = true;
+    clearBanner($("mainBanner"));
+    clearBanner($("recordMsg"));
+    $("solveStatus").innerHTML = '<span class="spin"></span>正在载入…';
+    return;
   }
   $("emptyHint").style.display = "none";
   $("workArea").style.display = "block";
-  $("limitEdit").value = state.max_float;
+  $("limitEdit").value = st.max_float;
   $("metaLine").textContent =
-    `图样 #${state.id} · ${state.height} 行 × ${state.width} 针 · L=${state.max_float} · 版本 v${state.version}`;
-  const wovenIdx = state.rows.filter(r => r.woven).map(r => r.index);
+    `图样 #${st.id} · ${st.height} 行 × ${st.width} 针 · L=${st.max_float} · 版本 v${st.version}`;
+  const wovenIdx = st.rows.filter(r => r.woven).map(r => r.index);
   $("wovenStat").textContent = wovenIdx.length;
   $("wovenRows").textContent = wovenIdx.length ? "（行 " + wovenIdx.join(", ") + "）" : "";
-  $("rowIdx").max = state.height - 1;
-  renderGrid();
-}
+  $("rowIdx").max = st.height - 1;
 
-function renderGrid() {
+  const running = isRunning(st.id);
+  $("solveBtn").disabled = running;
+  $("unravelBtn").disabled = false;   // 求解期间也允许报拆（会使本次结果过期）
+  $("recordBtn").disabled = false;    // 同理，录入也会使本次结果过期
+  if (running) {
+    $("solveStatus").innerHTML = '<span class="spin"></span>求解中…（可继续录入/报拆，或切到其它图）';
+  } else if (st.solution && st.solution.version !== st.version) {
+    $("solveStatus").textContent = "图样已变化，现有方案已过期，请重新计算。";
+  } else {
+    $("solveStatus").textContent = "";
+  }
+  renderGrid(st);
+}function renderGrid(st) {
   const host = $("gridHost");
   host.innerHTML = "";
-  const sol = state.solution && state.solution.version === state.version
-    ? state.solution.payload : null;
-  const W = state.width;
+  const sol = st.solution && st.solution.version === st.version
+    ? st.solution.payload : null;
+  const W = st.width;
   const table = document.createElement("table");
   table.className = "grid";
 
@@ -234,7 +359,7 @@ function renderGrid() {
   }
   table.appendChild(head);
 
-  state.rows.forEach((row, r) => {
+  st.rows.forEach((row, r) => {
     const tr = document.createElement("tr");
     const rip = sol && sol.rows_to_rip.includes(r);
     const retain = sol && sol.solvable && r < sol.retained;
@@ -247,7 +372,7 @@ function renderGrid() {
     const planGaps = sol ? sol.tuck_gaps[r] : [];
     for (let x = 0; x < W; x++) {
       const cell = document.createElement("td");
-      cell.innerHTML = `<div class="cell v${row.cells[x]}">${state.symbols[row.cells[x]]}</div>`;
+      cell.innerHTML = `<div class="cell v${row.cells[x]}">${st.symbols[row.cells[x]]}</div>`;
       tr.appendChild(cell);
       if (x < W - 1) {
         const g = x + 1;
@@ -280,7 +405,7 @@ function renderGrid() {
   });
   host.appendChild(table);
 
-  // 方案结论横幅
+  // 方案结论横幅（只属于当前正在看的图样）
   if (sol) {
     if (!sol.solvable) {
       showBanner($("mainBanner"), "err",
@@ -299,6 +424,85 @@ function renderGrid() {
     "提示：每行合法缝随色段变化，录入非法缝会被拒绝；边界缝是天然固线点，不能录入。";
 }
 
+// ---------- 求解任务轮询（每个图样各自独立） ----------
+function ensurePoll(pid, jobId, submittedVersion) {
+  const rt = runtimes.get(pid);
+  if (rt && rt.jobId === jobId && rt.timer) { rt.status = "running"; return; }
+  stopTimer(pid);
+  const nr = { jobId, submittedVersion, status: "running", timer: null };
+  runtimes.set(pid, nr);
+  nr.timer = setInterval(() => pollOnce(pid, nr), 400);
+  if (pid === activeId && cache.has(pid)) applyState();
+}
+
+async function pollOnce(pid, rt) {
+  let job;
+  try {
+    job = await api(`/api/jobs/${rt.jobId}`);
+  } catch (e) {
+    if (runtimes.get(pid) !== rt) return;   // 该图样已换了更新的任务
+    stopTimer(pid); rt.status = "error";
+    loadPatterns();
+    if (pid === activeId) {
+      applyState();
+      showBanner($("mainBanner"), "err", "求解任务查询失败：" + e.message);
+    }
+    return;
+  }
+  if (runtimes.get(pid) !== rt) return;
+  if (job.status === "running") return;
+
+  // 任务已结束：停表，取该图样最新状态
+  stopTimer(pid);
+  rt.status = job.status;
+  let data;
+  try {
+    data = await api(`/api/patterns/${pid}/solve-status`);
+  } catch (e) {
+    if (runtimes.get(pid) !== rt) return;
+    loadPatterns();
+    if (pid === activeId) showBanner($("mainBanner"), "err", e.message);
+    return;
+  }
+  if (runtimes.get(pid) !== rt) return;
+
+  mergeState(pid, data.state);
+
+  // 服务端已有更新一次求解在跑（例如另一个页面/标签提交）：改跟新任务
+  if (data.job && data.job.id !== rt.jobId) {
+    if (data.job.status === "running") {
+      ensurePoll(pid, data.job.id, data.job.version);
+      loadPatterns();
+      return;
+    }
+    // 更新的一次求解已结束：以它的状态为准，本任务不再单独提示
+    rt.status = data.job.status;
+    job = data.job;
+  }
+  loadPatterns();
+
+  // 迟到的回包只更新它所属图样的缓存；正在看别的图时绝不改当前页
+  if (pid !== activeId) return;
+  applyState();
+  if (job.status === "stale") {
+    showBanner($("mainBanner"), "warn",
+      "本次计算结果已过期（求解期间图样发生变化），已丢弃，旧指引不会恢复。请重新计算。");
+  } else if (job.status === "superseded") {
+    showBanner($("mainBanner"), "warn",
+      "本次求解已被更新的一次求解取代，结果未采纳。");
+  } else if (job.status === "error") {
+    showBanner($("mainBanner"), "err", "求解失败：" + (job.error || "未知错误"));
+  } else if (job.status === "done" && !validSolution(data.state)) {
+    showBanner($("mainBanner"), "warn",
+      "求解已完成，但图样在结果返回后又发生了变化，方案已过期，请重新计算。");
+  }
+  // done 且方案有效：applyState 已直接显示结论
+}
+
+function validSolution(st) {
+  return !!st && !!st.solution && st.solution.version === st.version;
+}
+
 // ---------- 新建图样 ----------
 $("createBtn").onclick = async () => {
   try {
@@ -311,89 +515,119 @@ $("createBtn").onclick = async () => {
         max_float: parseInt($("limitInput").value, 10)
       })
     });
-    state = body; stateVersion = state.version;
-    clearBanner($("mainBanner"));
-    applyState();
-    loadPatterns(state.id);
+    mergeState(body.id, body);
+    await selectPattern(body.id);
   } catch (e) { showBanner($("createMsg"), "err", e.message); }
 };
 
-// ---------- 录入一行 ----------
+// ---------- 录入一行（发给点击时正在看的图样，回包不串图） ----------
 $("recordBtn").onclick = async () => {
+  const pid = activeId;
+  const st = currentState();
+  if (!pid || !st || st.id !== pid) {
+    showBanner($("recordMsg"), "warn", "图样尚未载入，不能录入。");
+    return;
+  }
   try {
     const r = parseInt($("rowIdx").value, 10);
     const gaps = $("gapInput").value.split(",").map(s => parseInt(s.trim(), 10))
                    .filter(s => !Number.isNaN(s));
-    const body = await api(`/api/patterns/${state.id}/rows/${r}/record`, {
+    const body = await api(`/api/patterns/${pid}/rows/${r}/record`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ gaps })
     });
-    state = body; applyState();
-    showBanner($("recordMsg"), "ok", `行 ${r} 实录已保存（版本 v${state.version}）`);
-  } catch (e) { showBanner($("recordMsg"), "err", e.message); }
+    // 回包属于发起时的图样；期间已切到别的图，则只更新缓存/历史，不覆盖当前页
+    mergeState(pid, body);
+    loadPatterns();
+    if (pid === activeId) {
+      applyState();
+      showBanner($("recordMsg"), "ok", `行 ${r} 实录已保存（版本 v${body.version}）`);
+    }
+  } catch (e) {
+    if (pid === activeId) showBanner($("recordMsg"), "err", e.message);
+  }
 };
 
-// ---------- 从末行报拆 ----------
+// ---------- 从末行报拆（同样锁定发起时的图样） ----------
 $("unravelBtn").onclick = async () => {
+  const pid = activeId;
+  const st = currentState();
+  if (!pid || !st || st.id !== pid) {
+    showBanner($("mainBanner"), "warn", "图样尚未载入，不能报拆。");
+    return;
+  }
   try {
-    const body = await api(`/api/patterns/${state.id}/unravel`, { method: "POST" });
-    state = body; applyState();
-    showBanner($("mainBanner"), "warn",
-      `已拆除末行实录（行 ${body.unraveled_row}），剩余已织行立即更新；旧指引作废。`);
-  } catch (e) { showBanner($("mainBanner"), "err", e.message); }
+    const body = await api(`/api/patterns/${pid}/unravel`, { method: "POST" });
+    mergeState(pid, body);
+    loadPatterns();
+    if (pid === activeId) {
+      applyState();
+      showBanner($("mainBanner"), "warn",
+        `已拆除末行实录（行 ${body.unraveled_row}），剩余已织行立即更新；旧指引作废。`);
+    }
+  } catch (e) {
+    if (pid === activeId) showBanner($("mainBanner"), "err", e.message);
+  }
 };
 
 // ---------- 改 L ----------
 $("limitBtn").onclick = async () => {
+  const pid = activeId;
+  const st = currentState();
+  if (!pid || !st || st.id !== pid) {
+    showBanner($("mainBanner"), "warn", "图样尚未载入，不能修改 L。");
+    return;
+  }
   try {
-    state = await api(`/api/patterns/${state.id}/limit`, {
+    const body = await api(`/api/patterns/${pid}/limit`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ max_float: parseInt($("limitEdit").value, 10) })
     });
-    applyState();
-  } catch (e) { showBanner($("mainBanner"), "err", e.message); }
+    mergeState(pid, body);
+    loadPatterns();
+    if (pid === activeId) applyState();
+  } catch (e) {
+    if (pid === activeId) showBanner($("mainBanner"), "err", e.message);
+  }
 };
 
-// ---------- 求解 + 轮询（版本核对，迟到结果不恢复旧指引） ----------
+// ---------- 发起求解（按图样独立，求解中也可切图再算另一幅） ----------
 $("solveBtn").onclick = async () => {
+  const pid = activeId;
+  const st = currentState();
+  if (!pid || !st || st.id !== pid) {
+    showBanner($("mainBanner"), "warn", "图样尚未载入，不能求解。");
+    return;
+  }
+  if (isRunning(pid)) return;
   try {
     clearBanner($("mainBanner"));
-    const submittedVersion = state.version;
-    const { job_id } = await api(`/api/patterns/${state.id}/solve`, { method: "POST" });
-    $("solveBtn").disabled = true;
-    $("solveStatus").innerHTML = '<span class="spin"></span>求解中…';
-    pollTimer = setInterval(async () => {
-      try {
-        const job = await api(`/api/jobs/${job_id}`);
-        if (job.status === "running") return;
-        clearInterval(pollTimer); pollTimer = null;
-        $("solveBtn").disabled = false;
-        $("solveStatus").textContent = "";
-        const fresh = await api(`/api/patterns/${state.id}`);
-        if (job.status === "stale" || job.version !== fresh.version
-            || submittedVersion !== fresh.version) {
-          state = fresh; stateVersion = fresh.version;
-          applyState();
-          showBanner($("mainBanner"), "warn",
-            "计算完成时图样已变化（求解期间发生报拆/录入），该迟到结果已丢弃，旧指引不会恢复。请重新计算。");
-          return;
-        }
-        state = fresh; stateVersion = fresh.version;
-        applyState();
-      } catch (e) {
-        clearInterval(pollTimer); pollTimer = null;
-        $("solveBtn").disabled = false;
-        $("solveStatus").textContent = "";
-        showBanner($("mainBanner"), "err", e.message);
-      }
-    }, 400);
-  } catch (e) { showBanner($("mainBanner"), "err", e.message); }
+    // 提交前先标记“提交中”，双击/连点不会重复发起；同一图样可等它算完再提交
+    submitting.add(pid);
+    applyState();
+    const resp = await api(`/api/patterns/${pid}/solve`, { method: "POST" });
+    submitting.delete(pid);
+    mergeState(pid, resp.state);
+    ensurePoll(pid, resp.job_id, resp.state.version);
+    if (pid === activeId) applyState();
+    loadPatterns();
+  } catch (e) {
+    submitting.delete(pid);
+    if (pid === activeId) {
+      applyState();
+      showBanner($("mainBanner"), "err", e.message);
+    }
+    loadPatterns();
+  }
 };
 
-$("refreshBtn").onclick = () => state && loadPattern(state.id);
+$("refreshBtn").onclick = () => { if (activeId != null) selectPattern(activeId); };
+
+// 初载历史列表；若无历史图样则提示新建
 loadPatterns();
 </script>
+
 </body>
 </html>

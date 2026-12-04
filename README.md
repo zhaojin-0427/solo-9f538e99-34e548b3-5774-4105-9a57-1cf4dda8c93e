@@ -28,6 +28,21 @@
 - 图上红框标注待拆行、▼ 标注补织/实织藏线针缝。
 - 从头织也无解时保留全部实录并给出提示。
 
+### 多图样交错操作
+
+- 每幅图样有独立的状态、方案和求解任务（`solve_seq` 按图样隔离），
+  前一幅还在算时可以切到后一幅立即发起求解；后一幅先算好就先显示。
+  两幅图版号相同也各用各的结果，互不覆盖。
+- 历史列表显示每幅图的“求解中…/已有方案”进度；求解任务在后台继续，
+  切走再切回原图会接上进度（`GET /api/patterns/<id>/solve-status`）。
+- 切回原图时若已有与当前版本一致的有效方案，直接显示，无需重算。
+- 连点图样只打开最后选中的一幅；新图数据未载入前，录入/报拆/求解按钮锁定，
+  不会误发到上一幅。已发出的录入/报拆仍由发起时的图样处理，回包只更新
+  该图样缓存，不会改动当前正在看的另一幅。
+- 迟到的求解回包、以及“方案已过期”提示只对所属图样生效；
+  正在看别的图时不会覆盖其方案与提示。
+- 同一幅图重复提交求解时，旧任务算完标记 `superseded`，不覆盖新方案的落库。
+
 ## 启动（Docker Compose）
 
 ```bash
@@ -44,6 +59,7 @@ SQLite 数据保存在命名卷 `jacquard-data`（容器内 `/data/jacquard.db`�
 python3 -m pip install -r requirements.txt
 JACQUARD_DB=./data/jacquard.db python3 -m app      # http://localhost:8000
 python3 -m pytest -q                                # 单元 + 集成测试
+npm install --no-save jsdom && bash tests/run_e2e_ui.sh   # 前端交错操作 E2E（jsdom）
 ```
 
 ## API 摘要
@@ -55,5 +71,6 @@ python3 -m pytest -q                                # 单元 + 集成测试
 | PATCH | `/api/patterns/<id>/limit` | 修改浮线上限 L |
 | POST | `/api/patterns/<id>/rows/<r>/record` | 录入第 r 行藏线缝 `{gaps:[...]}` |
 | POST | `/api/patterns/<id>/unravel` | 从末行报拆一条实录 |
-| POST | `/api/patterns/<id>/solve` | 提交后台求解，返回 job_id |
-| GET | `/api/jobs/<job_id>` | 查询任务（running/done/stale/error） |
+| POST | `/api/patterns/<id>/solve` | 提交后台求解，返回 job_id 与任务快照 |
+| GET | `/api/jobs/<job_id>` | 查询任务（running/done/stale/superseded/error） |
+| GET | `/api/patterns/<id>/solve-status` | 换回原图续查：该图最近任务 + 当前状态（含有效方案） |

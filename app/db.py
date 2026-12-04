@@ -2,6 +2,8 @@
 
 版本号 version 随任何会改变指引的操作（新建图样、改限制、录入/拆除实录）递增，
 用于前端和后台求解任务识别“迟到结果”：方案只在版本匹配时才被采纳。
+solve_seq 是每个图样独立的求解序号，新提交求解会使其 +1，旧任务据此判定自己
+已被取代（不能覆盖新任务的方案）。
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ CREATE TABLE IF NOT EXISTS patterns (
     symbols TEXT NOT NULL,
     max_float INTEGER NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
+    solve_seq INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS records (
@@ -54,6 +57,10 @@ def init_db(path: str) -> None:
     conn = get_db(path)
     try:
         conn.executescript(SCHEMA)
+        # 轻量迁移：旧库补 solve_seq 列（逐图样独立求解序号）
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(patterns)")}
+        if "solve_seq" not in cols:
+            conn.execute("ALTER TABLE patterns ADD COLUMN solve_seq INTEGER NOT NULL DEFAULT 0")
         conn.commit()
     finally:
         conn.close()
@@ -77,13 +84,16 @@ def list_patterns(conn: sqlite3.Connection) -> list[dict]:
         "SELECT p.id, p.grid_text, p.width, p.height, p.symbols, p.max_float,"
         " p.version, p.created_at,"
         " (SELECT COUNT(*) FROM records r WHERE r.pattern_id=p.id) AS woven_rows,"
-        " (SELECT MAX(r.row_index) FROM records r WHERE r.pattern_id=p.id) AS last_row"
+        " (SELECT MAX(r.row_index) FROM records r WHERE r.pattern_id=p.id) AS last_row,"
+        " (SELECT s.version FROM solutions s WHERE s.pattern_id=p.id) AS solution_version"
         " FROM patterns p ORDER BY p.id DESC"
     ).fetchall()
     out = []
     for r in rows:
         d = dict(r)
         d["symbols"] = json.loads(d["symbols"])
+        # 只有与当前图样版本一致的方案才是有效指引
+        d["has_solution"] = d.get("solution_version") == d["version"]
         out.append(d)
     return out
 
@@ -108,6 +118,13 @@ def bump_version(conn: sqlite3.Connection, pid: int) -> int:
     conn.execute("UPDATE patterns SET version=version+1 WHERE id=?", (pid,))
     conn.commit()
     return get_pattern(conn, pid)["version"]
+
+
+def bump_solve_seq(conn: sqlite3.Connection, pid: int) -> int:
+    """登记一次新的求解提交，返回该图样的新求解序号。"""
+    conn.execute("UPDATE patterns SET solve_seq=solve_seq+1 WHERE id=?", (pid,))
+    conn.commit()
+    return get_pattern(conn, pid)["solve_seq"]
 
 
 def get_records(conn: sqlite3.Connection, pid: int) -> dict[int, int]:
@@ -140,14 +157,16 @@ def count_woven(conn: sqlite3.Connection, pid: int) -> int:
     ).fetchone()["c"]
 
 
-def save_solution(conn: sqlite3.Connection, pid: int, version: int, payload: dict) -> None:
+def save_solution(conn: sqlite3.Connection, pid: int, version: int, payload: dict,
+                  commit: bool = True) -> None:
     conn.execute(
         "INSERT INTO solutions (pattern_id, version, payload, updated_at) VALUES (?, ?, ?, ?)"
         " ON CONFLICT(pattern_id) DO UPDATE SET version=excluded.version,"
         " payload=excluded.payload, updated_at=excluded.updated_at",
         (pid, version, json.dumps(payload, ensure_ascii=False), _now()),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def get_solution(conn: sqlite3.Connection, pid: int) -> dict | None:
